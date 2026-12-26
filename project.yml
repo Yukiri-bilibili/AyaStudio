@@ -1,0 +1,36 @@
+# XcodeGen 备用工程描述：万一手写 .xcodeproj 在你的 Xcode 版本上打不开，
+# 装个 xcodegen（brew install xcodegen）然后在本目录执行：
+#     rm -rf AyaStudio.xcodeproj && xcodegen generate --spec project.yml
+# 会重新生成 AyaStudio.xcodeproj。
+#
+# 注意 Web 目录必须作为"蓝色文件夹"整体拷贝（type: folder），
+# 否则 Xcode 会打散层级，服务端的相对路径就全错了。
+name: AyaStudio
+options:
+  bundleIdPrefix: lol.nodium
+  deploymentTarget:
+    iOS: "15.0"
+  createIntermediateGroups: true
+targets:
+  AyaStudio:
+    type: application
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: AyaStudio
+        excludes:
+          - "Info.plist"
+          - "Web"
+      - path: AyaStudio/Web
+        type: folder
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: lol.nodium.ayastudio.wrapper
+        PRODUCT_NAME: AyaStudio
+        INFOPLIST_FILE: AyaStudio/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "5.0"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        CODE_SIGN_STYLE: Automatic
