@@ -1,7 +1,7 @@
 name: Build unsigned IPA
 
 # ─────────────────────────────────────────────────────────────
-# iPad 版 · workflow-version: 5
+# iPad 版 · workflow-version: 6
 # 不依赖 brew / xcodegen / xcodebuild，直接用 xcrun swiftc 编出 .app 再压成 ipa：
 # 少一步 brew 就少一个失败点，编译也快得多。
 #
@@ -39,7 +39,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          echo "workflow-version: 5"
+          echo "workflow-version: 6"
           echo "runner: ${{ matrix.os }}"
           sw_vers
           xcrun --sdk iphoneos --show-sdk-version
@@ -86,19 +86,31 @@ jobs:
 
       - name: 编译 Swift 成 .app
         run: |
-          set -euo pipefail
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           echo "SDK=$SDK"
           mkdir -p build/AyaStudio.app
-          xcrun --sdk iphoneos swiftc \
+          set +e
+          OUTPUT=$(xcrun --sdk iphoneos swiftc \
             -sdk "$SDK" \
             -target arm64-apple-ios15.0 \
+            -swift-version 5 \
             -parse-as-library \
             -O \
             -module-name AyaStudio \
             AppDelegate.swift WebHostViewController.swift LocalHTTPServer.swift \
             -o build/AyaStudio.app/AyaStudio \
-            -framework UIKit -framework WebKit -framework Network
+            -framework UIKit -framework WebKit -framework Network 2>&1)
+          CODE=$?
+          set -e
+          echo "$OUTPUT"
+          if [ "$CODE" -ne 0 ]; then
+            echo "--- 把前 12 条 error 转成注解，方便复制回传 ---"
+            (echo "$OUTPUT" | grep -E "error:" || true) | head -12 | while IFS= read -r line; do
+              echo "::error::$(printf '%s' "$line" | sed "s|$PWD/||g")"
+            done
+            echo "::error::swiftc 退出码 $CODE"
+            exit 1
+          fi
           ls -lh build/AyaStudio.app/AyaStudio
           file build/AyaStudio.app/AyaStudio
 
