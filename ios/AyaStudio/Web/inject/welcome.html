@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Start Page</title>
+<style>
+  :root { color-scheme: light; }
+  html, body { margin: 0; height: 100%; background: #f5f6f8; }
+  body {
+    font: 14px/1.55 -apple-system, "SF Pro Text", "PingFang SC", system-ui, sans-serif;
+    color: #20242a;
+    display: grid;
+    place-items: center;
+  }
+  .wrap { width: min(560px, calc(100vw - 48px)); text-align: left; }
+  .logo {
+    width: 64px; height: 64px; border-radius: 16px; margin-bottom: 18px;
+    background: linear-gradient(160deg, #1b2533, #2c3f57);
+    display: grid; place-items: center;
+    box-shadow: 0 8px 24px rgba(19, 32, 51, .22);
+  }
+  .logo svg { width: 34px; height: 34px; }
+  h1 { font-size: 22px; margin: 0 0 4px; letter-spacing: .2px; }
+  .sub { color: #5c6673; margin: 0 0 22px; }
+  button {
+    -webkit-appearance: none; appearance: none;
+    border: 0; border-radius: 10px; padding: 12px 18px;
+    font: 600 14px/1.2 inherit; color: #fff;
+    background: #2878c8; cursor: pointer;
+  }
+  button:active { transform: translateY(1px); }
+  .hint {
+    margin-top: 22px; padding-top: 18px; border-top: 1px solid #e2e6ec;
+    color: #5c6673; font-size: 12.5px;
+  }
+  .hint b { color: #20242a; font-weight: 600; }
+  kbd {
+    font: 11px/1 ui-monospace, Menlo, monospace; padding: 2px 5px;
+    border-radius: 4px; background: #e9edf3; color: #333b46;
+  }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="logo">
+      <svg viewBox="0 0 24 24" fill="none" stroke="#7fd4ff" stroke-width="1.4" stroke-linejoin="round">
+        <path d="M12 2.6 21 7.5v9L12 21.4 3 16.5v-9z"/>
+        <path d="M3 7.5 12 12.4l9-4.9M12 12.4v9"/>
+      </svg>
+    </div>
+    <h1>Aya Studio</h1>
+    <p class="sub">Roblox Studio 2016 的 WebAssembly 移植 · iOS 外壳</p>
+    <button id="open">打开工程 (.rbxl / .rbxlx)</button>
+    <p class="hint">
+      <b>视角</b>：点亮右侧「右键」后拖动，或在 3D 视口内双指拖动<br>
+      <b>鼠标</b>：右侧按钮切换 鼠标 / 触摸；接蓝牙鼠标时可直接悬停与右键<br>
+      <b>工程</b>：也可以从左上角 <kbd>···</kbd> 菜单导入，文件会存进 App 的 Places 目录
+    </p>
+  </div>
+<script>
+  document.getElementById('open').addEventListener('click', function () {
+    var api = null;
+    try { api = window.parent && window.parent.AyaStudio; } catch (e) { api = null; }
+    if (api && typeof api.pickPlace === 'function') {
+      Promise.resolve(api.pickPlace()).catch(function (err) {
+        alert('打开失败：' + err);
+      });
+    } else {
+      alert('请从 Studio 左上角的 File 菜单打开工程');
+    }
+  });
+</script>
+</body>
+</html>
