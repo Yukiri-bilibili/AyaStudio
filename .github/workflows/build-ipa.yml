@@ -6,7 +6,8 @@ name: Build unsigned IPA
 #
 # 运行：Actions → Build unsigned IPA → Run workflow
 #   zip_url = 你网页整包 zip 的公开直链（GitHub Release 附件）
-# 产物：本次运行页面底部 Artifacts → AyaStudio-unsigned-ipa
+# 产物：① 仓库首页右侧 Releases 里的 ipa-build-<编号>（iPad 上最好找）
+#       ② 运行页底部 Artifacts → AyaStudio-unsigned-ipa（14 天内有效）
 # ─────────────────────────────────────────────────────────────
 on:
   workflow_dispatch:
@@ -15,11 +16,14 @@ on:
         description: "网页整包 zip 的公开直链（Roblox-studio-web.zip，可放在 Release 附件）"
         required: true
         default: ""
-  push:
-    branches: [main, master]
+
+permissions:
+  contents: write
 
 jobs:
   build:
+    # macOS 14 镜像已于 2026-11-02 退役（macos-14 会报 “configuration ... is not supported”）。
+    # 备选：macos-latest（现指向 macOS 26）、macos-26、macos-15-xlarge。
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -29,6 +33,7 @@ jobs:
         run: |
           xcodebuild -version
           xcode-select -p
+          sw_vers
 
       - name: 取网页资源
         env:
@@ -104,10 +109,46 @@ jobs:
           ls -lh AyaStudio.ipa
           unzip -l AyaStudio.ipa | head -6
 
-      - name: 上传产物
+      - name: 产物清点
+        run: |
+          set -euo pipefail
+          F="build/AyaStudio.ipa"
+          test -f "$F" || { echo "::error::没生成 ipa"; exit 1; }
+          SIZE=$(wc -c < "$F")
+          echo "ipa 字节数 = $SIZE"
+          shasum -a 256 "$F" | tee build/ipa.sha256
+          # 小于 50MB 说明 Web 资源没进包，装上去也是白屏
+          if [ "$SIZE" -lt 52428800 ]; then
+            echo "::error::ipa 只有 $((SIZE/1024/1024))MB，Web 资源没被打进去"
+            exit 1
+          fi
+          cp "$F" build/AyaStudio.ipa.bak
+
+      - name: 上传产物（Artifacts）
         uses: actions/upload-artifact@v4
         with:
           name: AyaStudio-unsigned-ipa
-          path: build/AyaStudio.ipa
+          path: |
+            build/AyaStudio.ipa
+            build/ipa.sha256
           if-no-files-found: error
           retention-days: 14
+
+      - name: 发布到 Releases（iPad 上最好找）
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ipa-build-${{ github.run_number }}
+          name: AyaStudio IPA build ${{ github.run_number }}
+          body: |
+            未签名 ipa，由 GitHub Actions 自动构建。
+            下载 `AyaStudio.ipa` 后用签名服务 / Sideloadly 安装。
+          files: |
+            build/AyaStudio.ipa
+            build/ipa.sha256
+          draft: false
+          prerelease: false
+
+      - name: 输出下载地址
+        if: always()
+        run: |
+          echo "::notice title=ipa 下载::仓库 Releases 页 → tag ipa-build-${{ github.run_number }} → AyaStudio.ipa；或本次运行页底部 Artifacts → AyaStudio-unsigned-ipa"
