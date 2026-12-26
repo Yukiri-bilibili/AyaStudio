@@ -1,13 +1,16 @@
 name: Build unsigned IPA
 
 # ─────────────────────────────────────────────────────────────
-# iPad 版：仓库里只需要这一个文件 + 一堆平铺的源文件。
-# 工程由 xcodegen 在云端生成，所以不需要 .xcodeproj（iOS 上根本看不到那个目录）。
+# iPad 版 · workflow-version: 5
+# 不依赖 brew / xcodegen / xcodebuild，直接用 xcrun swiftc 编出 .app 再压成 ipa：
+# 少一步 brew 就少一个失败点，编译也快得多。
 #
-# 运行：Actions → Build unsigned IPA → Run workflow
-#   zip_url = 你网页整包 zip 的公开直链（GitHub Release 附件）
-# 产物：① 仓库首页右侧 Releases 里的 ipa-build-<编号>（iPad 上最好找）
-#       ② 运行页底部 Artifacts → AyaStudio-unsigned-ipa（14 天内有效）
+# 运行：Actions → Build unsigned IPA → Run workflow，填 zip_url
+# 产物：仓库首页右侧 Releases → ipa-build-<编号>-<机型> → AyaStudio.ipa
+#
+# 同时申请两种机型（Intel + Apple Silicon），一台排不上另一台通常能拿到：
+# GitHub 分配不到机器时会报 “job was not acquired by Runner of type hosted”。
+# 公开仓库使用标准 runner 不扣分钟。
 # ─────────────────────────────────────────────────────────────
 on:
   workflow_dispatch:
@@ -22,18 +25,27 @@ permissions:
 
 jobs:
   build:
-    # macOS 14 镜像已于 2026-11-02 退役（macos-14 会报 “configuration ... is not supported”）。
-    # 备选：macos-latest（现指向 macOS 26）、macos-26、macos-15-xlarge。
-    runs-on: macos-15
-    timeout-minutes: 45
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        os: [macos-15-intel, macos-15]
     steps:
       - uses: actions/checkout@v4
 
-      - name: 环境信息
+      - name: 版本与权限自检
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          xcodebuild -version
-          xcode-select -p
+          echo "workflow-version: 5"
+          echo "runner: ${{ matrix.os }}"
           sw_vers
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun swiftc --version
+          echo "--- token 权限（push 必须是 true，否则发不了 Release）---"
+          gh api "repos/${{ github.repository }}" --jq '.permissions, .visibility' || echo "读取失败，token 可能无权限"
 
       - name: 取网页资源
         env:
@@ -42,14 +54,13 @@ jobs:
           set -euo pipefail
           mkdir -p Web/inject
           if [ -z "${ZIP_URL:-}" ]; then
-            echo "::error::没有传 zip_url。请把 Roblox-studio-web.zip 传成 Release 附件，再填它的直链。"
+            echo "::error::没有传 zip_url。"
             exit 1
           fi
           echo "→ 下载 $ZIP_URL"
           curl -fL --retry 3 --retry-delay 3 -A "Mozilla/5.0" -o /tmp/web.zip "$ZIP_URL"
           ls -lh /tmp/web.zip
           unzip -q -o /tmp/web.zip -d Web
-          # 兼容 zip 里多套了一层目录的情况
           if [ ! -f Web/index.html ]; then
             found=$(find Web -maxdepth 3 -name index.html | head -1)
             if [ -n "$found" ]; then
@@ -62,9 +73,7 @@ jobs:
             fi
           fi
           cp ios-shim.js welcome.html Web/inject/
-          echo "→ 资源清单"
           ls -lh Web
-          # 体积校验：截断是最常见的"能打包但白屏"原因
           for pair in "Aya.Studio.wasm 60000000" "Aya.Studio.data 200000000"; do
             set -- $pair
             actual=$(wc -c < "Web/$1")
@@ -75,35 +84,38 @@ jobs:
             echo "  $1 = $((actual/1024/1024))MB"
           done
 
-      - name: 安装 xcodegen 并生成工程
-        run: |
-          brew install xcodegen
-          xcodegen generate --spec project.yml
-          ls -d AyaStudio.xcodeproj
-
-      - name: 构建未签名 IPA
+      - name: 编译 Swift 成 .app
         run: |
           set -euo pipefail
-          xcodebuild \
-            -project AyaStudio.xcodeproj \
-            -scheme AyaStudio \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            -archivePath build/AyaStudio.xcarchive \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            EXPANDED_CODE_SIGN_IDENTITY="" \
-            archive | tail -60
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          echo "SDK=$SDK"
+          mkdir -p build/AyaStudio.app
+          xcrun --sdk iphoneos swiftc \
+            -sdk "$SDK" \
+            -target arm64-apple-ios15.0 \
+            -parse-as-library \
+            -O \
+            -module-name AyaStudio \
+            AppDelegate.swift WebHostViewController.swift LocalHTTPServer.swift \
+            -o build/AyaStudio.app/AyaStudio \
+            -framework UIKit -framework WebKit -framework Network
+          ls -lh build/AyaStudio.app/AyaStudio
+          file build/AyaStudio.app/AyaStudio
 
-      - name: 打包 Payload 成 ipa
+      - name: 组装 app 包并压成 ipa
         run: |
           set -euo pipefail
-          APP="build/AyaStudio.xcarchive/Products/Applications/AyaStudio.app"
-          test -d "$APP"
-          rm -rf "$APP/_CodeSignature" "$APP/embedded.mobileprovision"
-          mkdir -p build/Payload
+          APP=build/AyaStudio.app
+          plutil -lint Info.plist
+          sed -e 's|\$(EXECUTABLE_NAME)|AyaStudio|g' \
+              -e 's|\$(PRODUCT_BUNDLE_IDENTIFIER)|lol.nodium.ayastudio.wrapper|g' \
+              -e 's|\$(PRODUCT_NAME)|AyaStudio|g' \
+              Info.plist > "$APP/Info.plist"
+          printf 'APPL????' > "$APP/PkgInfo"
+          cp -R Web "$APP/Web"
+          test -f "$APP/Web/index.html"
+          du -sh "$APP"
+          rm -rf build/Payload && mkdir -p build/Payload
           cp -R "$APP" build/Payload/
           cd build && zip -qry AyaStudio.ipa Payload
           ls -lh AyaStudio.ipa
@@ -115,40 +127,44 @@ jobs:
           F="build/AyaStudio.ipa"
           test -f "$F" || { echo "::error::没生成 ipa"; exit 1; }
           SIZE=$(wc -c < "$F")
-          echo "ipa 字节数 = $SIZE"
+          echo "ipa 字节数 = $SIZE（$((SIZE/1024/1024))MB）"
           shasum -a 256 "$F" | tee build/ipa.sha256
-          # 小于 50MB 说明 Web 资源没进包，装上去也是白屏
           if [ "$SIZE" -lt 52428800 ]; then
-            echo "::error::ipa 只有 $((SIZE/1024/1024))MB，Web 资源没被打进去"
+            echo "::error::ipa 只有 $((SIZE/1024/1024))MB，Web 资源没进包"
             exit 1
           fi
-          cp "$F" build/AyaStudio.ipa.bak
 
       - name: 上传产物（Artifacts）
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: AyaStudio-unsigned-ipa
+          name: AyaStudio-ipa-${{ matrix.os }}
           path: |
             build/AyaStudio.ipa
             build/ipa.sha256
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 14
 
-      - name: 发布到 Releases（iPad 上最好找）
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ipa-build-${{ github.run_number }}
-          name: AyaStudio IPA build ${{ github.run_number }}
-          body: |
-            未签名 ipa，由 GitHub Actions 自动构建。
-            下载 `AyaStudio.ipa` 后用签名服务 / Sideloadly 安装。
-          files: |
-            build/AyaStudio.ipa
-            build/ipa.sha256
-          draft: false
-          prerelease: false
+      - name: 发布到 Releases
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="ipa-build-${GITHUB_RUN_NUMBER}-${{ matrix.os }}"
+          echo "→ 创建 Release $TAG"
+          if ! gh release create "$TAG" \
+                build/AyaStudio.ipa build/ipa.sha256 \
+                --title "AyaStudio IPA build ${GITHUB_RUN_NUMBER} (${{ matrix.os }})" \
+                --notes "未签名 ipa，GitHub Actions 自动构建。下载 AyaStudio.ipa 后自行签名安装。" ; then
+            echo "::error::发布 Release 失败。99% 是仓库权限：Settings → Actions → General → Workflow permissions 选 Read and write permissions，然后重跑。"
+            exit 1
+          fi
+          gh release view "$TAG" --json url --jq '.url'
 
-      - name: 输出下载地址
+      - name: 汇总
         if: always()
         run: |
-          echo "::notice title=ipa 下载::仓库 Releases 页 → tag ipa-build-${{ github.run_number }} → AyaStudio.ipa；或本次运行页底部 Artifacts → AyaStudio-unsigned-ipa"
+          echo "::notice title=ipa 下载（${{ matrix.os }}）::https://github.com/${{ github.repository }}/releases"
+          echo "::notice title=本次运行日志::https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          ls -lh build/ 2>/dev/null || true
