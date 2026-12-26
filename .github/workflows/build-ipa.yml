@@ -1,0 +1,113 @@
+name: Build unsigned IPA
+
+# ─────────────────────────────────────────────────────────────
+# iPad 版：仓库里只需要这一个文件 + 一堆平铺的源文件。
+# 工程由 xcodegen 在云端生成，所以不需要 .xcodeproj（iOS 上根本看不到那个目录）。
+#
+# 运行：Actions → Build unsigned IPA → Run workflow
+#   zip_url = 你网页整包 zip 的公开直链（GitHub Release 附件）
+# 产物：本次运行页面底部 Artifacts → AyaStudio-unsigned-ipa
+# ─────────────────────────────────────────────────────────────
+on:
+  workflow_dispatch:
+    inputs:
+      zip_url:
+        description: "网页整包 zip 的公开直链（Roblox-studio-web.zip，可放在 Release 附件）"
+        required: true
+        default: ""
+  push:
+    branches: [main, master]
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 环境信息
+        run: |
+          xcodebuild -version
+          xcode-select -p
+
+      - name: 取网页资源
+        env:
+          ZIP_URL: ${{ github.event.inputs.zip_url }}
+        run: |
+          set -euo pipefail
+          mkdir -p Web/inject
+          if [ -z "${ZIP_URL:-}" ]; then
+            echo "::error::没有传 zip_url。请把 Roblox-studio-web.zip 传成 Release 附件，再填它的直链。"
+            exit 1
+          fi
+          echo "→ 下载 $ZIP_URL"
+          curl -fL --retry 3 --retry-delay 3 -A "Mozilla/5.0" -o /tmp/web.zip "$ZIP_URL"
+          ls -lh /tmp/web.zip
+          unzip -q -o /tmp/web.zip -d Web
+          # 兼容 zip 里多套了一层目录的情况
+          if [ ! -f Web/index.html ]; then
+            found=$(find Web -maxdepth 3 -name index.html | head -1)
+            if [ -n "$found" ]; then
+              d=$(dirname "$found")
+              echo "→ 资源在子目录 $d，上提一层"
+              shopt -s dotglob
+              mv "$d"/* Web/ 2>/dev/null || true
+              shopt -u dotglob
+              rm -rf "$d"
+            fi
+          fi
+          cp ios-shim.js welcome.html Web/inject/
+          echo "→ 资源清单"
+          ls -lh Web
+          # 体积校验：截断是最常见的"能打包但白屏"原因
+          for pair in "Aya.Studio.wasm 60000000" "Aya.Studio.data 200000000"; do
+            set -- $pair
+            actual=$(wc -c < "Web/$1")
+            if [ "$actual" -lt "$2" ]; then
+              echo "::error::Web/$1 只有 $((actual/1024/1024))MB，被截断了"
+              exit 1
+            fi
+            echo "  $1 = $((actual/1024/1024))MB"
+          done
+
+      - name: 安装 xcodegen 并生成工程
+        run: |
+          brew install xcodegen
+          xcodegen generate --spec project.yml
+          ls -d AyaStudio.xcodeproj
+
+      - name: 构建未签名 IPA
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project AyaStudio.xcodeproj \
+            -scheme AyaStudio \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/AyaStudio.xcarchive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            EXPANDED_CODE_SIGN_IDENTITY="" \
+            archive | tail -60
+
+      - name: 打包 Payload 成 ipa
+        run: |
+          set -euo pipefail
+          APP="build/AyaStudio.xcarchive/Products/Applications/AyaStudio.app"
+          test -d "$APP"
+          rm -rf "$APP/_CodeSignature" "$APP/embedded.mobileprovision"
+          mkdir -p build/Payload
+          cp -R "$APP" build/Payload/
+          cd build && zip -qry AyaStudio.ipa Payload
+          ls -lh AyaStudio.ipa
+          unzip -l AyaStudio.ipa | head -6
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: AyaStudio-unsigned-ipa
+          path: build/AyaStudio.ipa
+          if-no-files-found: error
+          retention-days: 14
