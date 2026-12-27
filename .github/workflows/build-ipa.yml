@@ -1,7 +1,7 @@
 name: Build unsigned IPA
 
 # ─────────────────────────────────────────────────────────────
-# workflow-version: 10
+# workflow-version: 11
 # 自适应两种仓库布局：管你把文件平铺在根目录，还是按 ios/ + web/ 分开放，都能构建。
 # 不依赖 brew / xcodegen / xcodebuild，直接用 xcrun swiftc 编出 .app 再压成 ipa。
 #
@@ -33,7 +33,7 @@ jobs:
 
       - name: 自检与定位文件
         run: |
-          echo "workflow-version: 10"
+          echo "workflow-version: 11"
           echo "runner: ${{ matrix.os }}"
           sw_vers
           xcrun --sdk iphoneos --show-sdk-version
@@ -41,10 +41,10 @@ jobs:
           echo "--- 仓库内容 ---"
           git ls-files | sed 's/^/  /'
           echo "--- 关键文件定位 ---"
-          SDIR=$(dirname "$(find . -maxdepth 4 -name AppDelegate.swift | head -1)")
-          PLIST=$(find . -maxdepth 4 -name Info.plist | head -1)
-          SHIM=$(find . -maxdepth 5 -name ios-shim.js | head -1)
-          WELC=$(find . -maxdepth 5 -name welcome.html | head -1)
+          SDIR=$(dirname "$(find . -maxdepth 4 -name AppDelegate.swift -print -quit)")
+          PLIST=$(find . -maxdepth 4 -name Info.plist -print -quit)
+          SHIM=$(find . -maxdepth 5 -name ios-shim.js -print -quit)
+          WELC=$(find . -maxdepth 5 -name welcome.html -print -quit)
           echo "源码目录: ${SDIR:-未找到}"
           echo "Info.plist: ${PLIST:-未找到}"
           echo "ios-shim.js: ${SHIM:-未找到}"
@@ -66,7 +66,7 @@ jobs:
           DIAG=build/diag.txt
           mkdir -p build Web/inject
           : > "$DIAG"
-          trap 'code=$?; echo "::error::脚本第 $LINENO 行失败，退出码 $code"; { echo "### 资源诊断（第 $LINENO 行，码 $code）"; echo "\`\`\`"; tail -30 "$DIAG"; echo "\`\`\`"; } >> "$GITHUB_STEP_SUMMARY"; exit $code' ERR
+          trap 'code=$?; echo "::error::第 $LINENO 行失败（码 $code），失败命令：$BASH_COMMAND"; { echo "### 资源诊断（第 $LINENO 行，码 $code）"; echo "失败命令：\`$BASH_COMMAND\`"; echo "\`\`\`"; tail -30 "$DIAG"; echo "\`\`\`"; } >> "$GITHUB_STEP_SUMMARY"; exit $code' ERR
 
           try_url() {
             u="$1"; tag="$2"
@@ -111,7 +111,7 @@ jobs:
 
           unzip -q -o /tmp/web.zip -d Web
           if [ ! -f Web/index.html ]; then
-            found=$(find Web -maxdepth 3 -name index.html | head -1 || true)
+            found=$(find Web -maxdepth 3 -name index.html -print -quit)
             if [ -n "${found:-}" ]; then
               d=$(dirname "$found"); echo "→ 资源在子目录 $d，上提一层"
               shopt -s dotglob; mv "$d"/* Web/ 2>/dev/null || true; shopt -u dotglob; rm -rf "$d"
@@ -121,7 +121,7 @@ jobs:
 
           # 键鼠垫片与欢迎页：仓库里在哪个位置都能找到
           for f in ios-shim.js welcome.html; do
-            src=$(find . -maxdepth 5 -name "$f" -not -path "./Web/*" | head -1)
+            src=$(find . -maxdepth 5 -name "$f" -not -path "./Web/*" -print -quit)
             if [ -n "${src:-}" ]; then
               cp "$src" "Web/inject/$f"
               echo "  垫片 $f ← $src" | tee -a "$DIAG"
@@ -141,8 +141,8 @@ jobs:
 
       - name: 编译 Swift 成 .app
         run: |
-          SDIR=$(dirname "$(find . -maxdepth 4 -name AppDelegate.swift | head -1)")
-          PLIST=$(find . -maxdepth 4 -name Info.plist | head -1)
+          SDIR=$(dirname "$(find . -maxdepth 4 -name AppDelegate.swift -print -quit)")
+          PLIST=$(find . -maxdepth 4 -name Info.plist -print -quit)
           echo "SDIR=$SDIR  PLIST=$PLIST"
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           mkdir -p build/AyaStudio.app
@@ -161,13 +161,13 @@ jobs:
           set -e
           echo "$OUTPUT"
           if [ "$CODE" -ne 0 ]; then
-            (echo "$OUTPUT" | grep -E "error:" || true) | head -12 | while IFS= read -r line; do
-              echo "::error::$(printf '%s' "$line" | sed "s|$PWD/||g")"
-            done
+            { (echo "$OUTPUT" | grep -E "error:" || true) | head -12 | while IFS= read -r line; do
+                echo "::error::$(printf '%s' "$line" | sed "s|$PWD/||g")"
+              done; } || true
             {
               echo "### 编译失败"
               echo '```'
-              echo "$OUTPUT" | head -40
+              echo "$OUTPUT" | head -40 || true
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
             exit 1
@@ -179,7 +179,7 @@ jobs:
         run: |
           set -eo pipefail
           APP=build/AyaStudio.app
-          PLIST=$(find . -maxdepth 4 -name Info.plist | head -1)
+          PLIST=$(find . -maxdepth 4 -name Info.plist -print -quit)
           plutil -lint "$PLIST"
           sed -e 's|\$(EXECUTABLE_NAME)|AyaStudio|g' \
               -e 's|\$(PRODUCT_BUNDLE_IDENTIFIER)|lol.nodium.ayastudio.wrapper|g' \
@@ -193,7 +193,7 @@ jobs:
           cp -R "$APP" build/Payload/
           cd build && zip -qry AyaStudio.ipa Payload
           ls -lh AyaStudio.ipa
-          unzip -l AyaStudio.ipa | head -6
+          unzip -l AyaStudio.ipa 2>/dev/null | head -6 || true
 
       - name: 产物清点
         run: |
