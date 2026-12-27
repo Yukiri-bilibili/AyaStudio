@@ -1,7 +1,7 @@
 name: Build unsigned IPA
 
 # ─────────────────────────────────────────────────────────────
-# iPad 版 · workflow-version: 6
+# iPad 版 · workflow-version: 7
 # 不依赖 brew / xcodegen / xcodebuild，直接用 xcrun swiftc 编出 .app 再压成 ipa：
 # 少一步 brew 就少一个失败点，编译也快得多。
 #
@@ -39,7 +39,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          echo "workflow-version: 6"
+          echo "workflow-version: 7"
           echo "runner: ${{ matrix.os }}"
           sw_vers
           xcrun --sdk iphoneos --show-sdk-version
@@ -51,16 +51,34 @@ jobs:
         env:
           ZIP_URL: ${{ github.event.inputs.zip_url }}
         run: |
-          set -euo pipefail
+          set -uo pipefail
           mkdir -p Web/inject
           if [ -z "${ZIP_URL:-}" ]; then
             echo "::error::没有传 zip_url。"
             exit 1
           fi
           echo "→ 下载 $ZIP_URL"
-          curl -fL --retry 3 --retry-delay 3 -A "Mozilla/5.0" -o /tmp/web.zip "$ZIP_URL"
-          ls -lh /tmp/web.zip
-          unzip -q -o /tmp/web.zip -d Web
+          HTTP=$(curl -fL --retry 3 --retry-delay 3 -A "Mozilla/5.0" \
+                   -o /tmp/web.zip -w '%{http_code} %{size_download}' "$ZIP_URL" || true)
+          echo "HTTP + 字节数: $HTTP"
+          ls -l /tmp/web.zip || { echo "::error::curl 没落地文件，URL 打不开（403/404 或被墙）"; exit 1; }
+
+          # 校验是不是真的 zip（PK\x03\x04）。指向 Release 页面而不是文件时，
+          # 这里会下到一整页 HTML，unzip 必然失败。
+          MAGIC=$(head -c 2 /tmp/web.zip | od -An -tx1 | tr -d ' \n')
+          echo "文件头: $MAGIC"
+          if [ "$MAGIC" != "504b" ]; then
+            echo "::error::下载到的不是 zip（文件头 $MAGIC，curl 返回 $HTTP）。zip_url 必须指向文件本身，形如 https://github.com/<用户名>/<仓库>/releases/download/<tag>/Roblox-studio-web.zip"
+            echo "--- 内容开头 300 字节 ---"
+            head -c 300 /tmp/web.zip
+            exit 1
+          fi
+
+          if ! unzip -q -o /tmp/web.zip -d Web; then
+            echo "::error::unzip 解压失败，压缩包可能不完整"
+            exit 1
+          fi
+
           if [ ! -f Web/index.html ]; then
             found=$(find Web -maxdepth 3 -name index.html | head -1)
             if [ -n "$found" ]; then
@@ -72,10 +90,20 @@ jobs:
               rm -rf "$d"
             fi
           fi
+          if [ ! -f Web/index.html ]; then
+            echo "::error::解压后没有 index.html，包结构不对。当前内容："
+            ls -R Web | head -40
+            exit 1
+          fi
+
           cp ios-shim.js welcome.html Web/inject/
           ls -lh Web
           for pair in "Aya.Studio.wasm 60000000" "Aya.Studio.data 200000000"; do
             set -- $pair
+            if [ ! -f "Web/$1" ]; then
+              echo "::error::Web/$1 不存在，包里缺这个文件"
+              exit 1
+            fi
             actual=$(wc -c < "Web/$1")
             if [ "$actual" -lt "$2" ]; then
               echo "::error::Web/$1 只有 $((actual/1024/1024))MB，被截断了"
