@@ -1,7 +1,7 @@
 name: Build unsigned IPA
 
 # ─────────────────────────────────────────────────────────────
-# iPad 版 · workflow-version: 7
+# iPad 版 · workflow-version: 9
 # 不依赖 brew / xcodegen / xcodebuild，直接用 xcrun swiftc 编出 .app 再压成 ipa：
 # 少一步 brew 就少一个失败点，编译也快得多。
 #
@@ -17,7 +17,7 @@ on:
     inputs:
       zip_url:
         description: "网页整包 zip 的公开直链（Roblox-studio-web.zip，可放在 Release 附件）"
-        required: true
+        required: false
         default: ""
 
 permissions:
@@ -39,7 +39,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          echo "workflow-version: 7"
+          echo "workflow-version: 9"
           echo "runner: ${{ matrix.os }}"
           sw_vers
           xcrun --sdk iphoneos --show-sdk-version
@@ -50,38 +50,63 @@ jobs:
       - name: 取网页资源
         env:
           ZIP_URL: ${{ github.event.inputs.zip_url }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          set -uo pipefail
-          mkdir -p Web/inject
-          if [ -z "${ZIP_URL:-}" ]; then
-            echo "::error::没有传 zip_url。"
-            exit 1
-          fi
-          echo "→ 下载 $ZIP_URL"
-          HTTP=$(curl -fL --retry 3 --retry-delay 3 -A "Mozilla/5.0" \
-                   -o /tmp/web.zip -w '%{http_code} %{size_download}' "$ZIP_URL" || true)
-          echo "HTTP + 字节数: $HTTP"
-          ls -l /tmp/web.zip || { echo "::error::curl 没落地文件，URL 打不开（403/404 或被墙）"; exit 1; }
+          set -eo pipefail
+          DIAG=build/diag.txt
+          mkdir -p build Web/inject
+          : > "$DIAG"
+          trap 'code=$?; echo "::error::脚本第 $LINENO 行失败，退出码 $code（详见运行页底部 Summary 的“资源诊断”）"; { echo "### 资源诊断（第 $LINENO 行，码 $code）"; echo "\`\`\`"; tail -30 "$DIAG"; echo "\`\`\`"; } >> "$GITHUB_STEP_SUMMARY"; exit $code' ERR
 
-          # 校验是不是真的 zip（PK\x03\x04）。指向 Release 页面而不是文件时，
-          # 这里会下到一整页 HTML，unzip 必然失败。
-          MAGIC=$(head -c 2 /tmp/web.zip | od -An -tx1 | tr -d ' \n')
-          echo "文件头: $MAGIC"
-          if [ "$MAGIC" != "504b" ]; then
-            echo "::error::下载到的不是 zip（文件头 $MAGIC，curl 返回 $HTTP）。zip_url 必须指向文件本身，形如 https://github.com/<用户名>/<仓库>/releases/download/<tag>/Roblox-studio-web.zip"
-            echo "--- 内容开头 300 字节 ---"
-            head -c 300 /tmp/web.zip
-            exit 1
+          try_url() {
+            u="$1"; tag="$2"
+            echo "→ [$tag] $u" | tee -a "$DIAG"
+            rm -f /tmp/web.zip
+            curl -fL --retry 2 --retry-delay 2 -A "Mozilla/5.0" -o /tmp/web.zip \
+                 -w 'HTTP=%{http_code} 字节=%{size_download}\n' "$u" 2>&1 | tee -a "$DIAG" | grep -vE '^ *[0-9]+ |Dload|^ *%' || true
+            [ -s /tmp/web.zip ] || { echo "  落地失败" | tee -a "$DIAG"; return 1; }
+            magic=$(head -c 2 /tmp/web.zip | od -An -tx1 | tr -d ' \n')
+            echo "  文件头=$magic" | tee -a "$DIAG"
+            [ "$magic" = "504b" ] || { echo "  不是 zip（下到的是网页）" | tee -a "$DIAG"; return 2; }
+            return 0
+          }
+
+          OK=""
+          # ① 调用时填的 zip_url
+          if [ -n "${ZIP_URL:-}" ]; then
+            if try_url "$ZIP_URL" "输入的 zip_url"; then OK="$ZIP_URL"; fi
+          else
+            echo "（未填 zip_url，跳过）" | tee -a "$DIAG"
           fi
 
-          if ! unzip -q -o /tmp/web.zip -d Web; then
-            echo "::error::unzip 解压失败，压缩包可能不完整"
-            exit 1
+          # ② 本仓库 Release 附件（枚举，挑 zip）
+          if [ -z "$OK" ]; then
+            echo "→ 枚举本仓库 Release 附件" | tee -a "$DIAG"
+            gh api "repos/${{ github.repository }}/releases" \
+               --jq '.[] | .tag_name as $t | .assets[] | "\($t)|\(.name)|\(.size)|\(.browser_download_url)"' \
+               >> "$DIAG" 2>&1 || echo "枚举失败" | tee -a "$DIAG"
+            grep -E '\|.*\.zip\|' "$DIAG" > /tmp/cand.txt 2>/dev/null || true
+            echo "--- 候选 ---" | tee -a "$DIAG"
+            cat /tmp/cand.txt 2>/dev/null | tee -a "$DIAG" || true
+            while IFS='|' read -r tag name size url; do
+              [ -n "${url:-}" ] || continue
+              if try_url "$url" "附件 $tag/$name"; then OK="$url"; break; fi
+            done < /tmp/cand.txt
           fi
 
+          # ③ 兜底：约定路径（本仓库 assets 这个 tag 下的同名包）
+          if [ -z "$OK" ]; then
+            guess="https://github.com/${{ github.repository }}/releases/download/assets/Roblox-studio-web.zip"
+            if try_url "$guess" "兜底约定路径"; then OK="$guess"; fi
+          fi
+
+          [ -n "$OK" ] || { echo "::error::所有来源都没拿到有效 zip。请确认仓库 Releases 里有 Roblox-studio-web.zip 附件"; exit 1; }
+          echo "✓ 取得 zip：$OK" | tee -a "$DIAG"
+
+          unzip -q -o /tmp/web.zip -d Web
           if [ ! -f Web/index.html ]; then
-            found=$(find Web -maxdepth 3 -name index.html | head -1)
-            if [ -n "$found" ]; then
+            found=$(find Web -maxdepth 3 -name index.html | head -1 || true)
+            if [ -n "${found:-}" ]; then
               d=$(dirname "$found")
               echo "→ 资源在子目录 $d，上提一层"
               shopt -s dotglob
@@ -90,27 +115,18 @@ jobs:
               rm -rf "$d"
             fi
           fi
-          if [ ! -f Web/index.html ]; then
-            echo "::error::解压后没有 index.html，包结构不对。当前内容："
-            ls -R Web | head -40
-            exit 1
-          fi
+          [ -f Web/index.html ] || { echo "::error::解压后没有 index.html"; exit 1; }
 
           cp ios-shim.js welcome.html Web/inject/
-          ls -lh Web
+          ls -lh Web | tee -a "$DIAG"
           for pair in "Aya.Studio.wasm 60000000" "Aya.Studio.data 200000000"; do
             set -- $pair
-            if [ ! -f "Web/$1" ]; then
-              echo "::error::Web/$1 不存在，包里缺这个文件"
-              exit 1
-            fi
+            [ -f "Web/$1" ] || { echo "::error::Web/$1 不存在"; exit 1; }
             actual=$(wc -c < "Web/$1")
-            if [ "$actual" -lt "$2" ]; then
-              echo "::error::Web/$1 只有 $((actual/1024/1024))MB，被截断了"
-              exit 1
-            fi
-            echo "  $1 = $((actual/1024/1024))MB"
+            [ "$actual" -ge "$2" ] || { echo "::error::Web/$1 只有 $((actual/1024/1024))MB，被截断"; exit 1; }
+            echo "  $1 = $((actual/1024/1024))MB" | tee -a "$DIAG"
           done
+          { echo "### 资源就绪"; echo "- 来源：$OK"; } >> "$GITHUB_STEP_SUMMARY"
 
       - name: 编译 Swift 成 .app
         run: |
