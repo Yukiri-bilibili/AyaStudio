@@ -1,22 +1,18 @@
 name: Build unsigned IPA
 
 # ─────────────────────────────────────────────────────────────
-# iPad 版 · workflow-version: 9
-# 不依赖 brew / xcodegen / xcodebuild，直接用 xcrun swiftc 编出 .app 再压成 ipa：
-# 少一步 brew 就少一个失败点，编译也快得多。
+# workflow-version: 10
+# 自适应两种仓库布局：管你把文件平铺在根目录，还是按 ios/ + web/ 分开放，都能构建。
+# 不依赖 brew / xcodegen / xcodebuild，直接用 xcrun swiftc 编出 .app 再压成 ipa。
 #
-# 运行：Actions → Build unsigned IPA → Run workflow，填 zip_url
+# 运行：Actions → Build unsigned IPA → Run workflow（zip_url 可留空，会自动去本仓库 Release 找）
 # 产物：仓库首页右侧 Releases → ipa-build-<编号>-<机型> → AyaStudio.ipa
-#
-# 同时申请两种机型（Intel + Apple Silicon），一台排不上另一台通常能拿到：
-# GitHub 分配不到机器时会报 “job was not acquired by Runner of type hosted”。
-# 公开仓库使用标准 runner 不扣分钟。
 # ─────────────────────────────────────────────────────────────
 on:
   workflow_dispatch:
     inputs:
       zip_url:
-        description: "网页整包 zip 的公开直链（Roblox-studio-web.zip，可放在 Release 附件）"
+        description: "网页整包 zip 的直链（可留空，留空则自动在本仓库 Release 附件里找）"
         required: false
         default: ""
 
@@ -35,17 +31,31 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: 版本与权限自检
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: 自检与定位文件
         run: |
-          echo "workflow-version: 9"
+          echo "workflow-version: 10"
           echo "runner: ${{ matrix.os }}"
           sw_vers
           xcrun --sdk iphoneos --show-sdk-version
           xcrun swiftc --version
-          echo "--- token 权限（push 必须是 true，否则发不了 Release）---"
-          gh api "repos/${{ github.repository }}" --jq '.permissions, .visibility' || echo "读取失败，token 可能无权限"
+          echo "--- 仓库内容 ---"
+          git ls-files | sed 's/^/  /'
+          echo "--- 关键文件定位 ---"
+          SDIR=$(dirname "$(find . -maxdepth 4 -name AppDelegate.swift | head -1)")
+          PLIST=$(find . -maxdepth 4 -name Info.plist | head -1)
+          SHIM=$(find . -maxdepth 5 -name ios-shim.js | head -1)
+          WELC=$(find . -maxdepth 5 -name welcome.html | head -1)
+          echo "源码目录: ${SDIR:-未找到}"
+          echo "Info.plist: ${PLIST:-未找到}"
+          echo "ios-shim.js: ${SHIM:-未找到}"
+          echo "welcome.html: ${WELC:-未找到}"
+          [ -n "$SDIR" ] || { echo "::error::仓库里找不到 AppDelegate.swift，请确认 3 个 .swift 已上传"; exit 1; }
+          [ -n "$PLIST" ] || { echo "::error::找不到 Info.plist"; exit 1; }
+          {
+            echo "### 自检"
+            echo "- 源码目录：\`${SDIR}\`"
+            echo "- 垫片：\`${SHIM:-无}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: 取网页资源
         env:
@@ -56,14 +66,15 @@ jobs:
           DIAG=build/diag.txt
           mkdir -p build Web/inject
           : > "$DIAG"
-          trap 'code=$?; echo "::error::脚本第 $LINENO 行失败，退出码 $code（详见运行页底部 Summary 的“资源诊断”）"; { echo "### 资源诊断（第 $LINENO 行，码 $code）"; echo "\`\`\`"; tail -30 "$DIAG"; echo "\`\`\`"; } >> "$GITHUB_STEP_SUMMARY"; exit $code' ERR
+          trap 'code=$?; echo "::error::脚本第 $LINENO 行失败，退出码 $code"; { echo "### 资源诊断（第 $LINENO 行，码 $code）"; echo "\`\`\`"; tail -30 "$DIAG"; echo "\`\`\`"; } >> "$GITHUB_STEP_SUMMARY"; exit $code' ERR
 
           try_url() {
             u="$1"; tag="$2"
             echo "→ [$tag] $u" | tee -a "$DIAG"
             rm -f /tmp/web.zip
             curl -fL --retry 2 --retry-delay 2 -A "Mozilla/5.0" -o /tmp/web.zip \
-                 -w 'HTTP=%{http_code} 字节=%{size_download}\n' "$u" 2>&1 | tee -a "$DIAG" | grep -vE '^ *[0-9]+ |Dload|^ *%' || true
+                 -w 'HTTP=%{http_code} 字节=%{size_download}\n' "$u" 2>&1 \
+                 | tee -a "$DIAG" | grep -vE '^ *[0-9]+ |Dload|^ *%' || true
             [ -s /tmp/web.zip ] || { echo "  落地失败" | tee -a "$DIAG"; return 1; }
             magic=$(head -c 2 /tmp/web.zip | od -An -tx1 | tr -d ' \n')
             echo "  文件头=$magic" | tee -a "$DIAG"
@@ -72,29 +83,24 @@ jobs:
           }
 
           OK=""
-          # ① 调用时填的 zip_url
           if [ -n "${ZIP_URL:-}" ]; then
             if try_url "$ZIP_URL" "输入的 zip_url"; then OK="$ZIP_URL"; fi
           else
             echo "（未填 zip_url，跳过）" | tee -a "$DIAG"
           fi
 
-          # ② 本仓库 Release 附件（枚举，挑 zip）
           if [ -z "$OK" ]; then
             echo "→ 枚举本仓库 Release 附件" | tee -a "$DIAG"
             gh api "repos/${{ github.repository }}/releases" \
                --jq '.[] | .tag_name as $t | .assets[] | "\($t)|\(.name)|\(.size)|\(.browser_download_url)"' \
                >> "$DIAG" 2>&1 || echo "枚举失败" | tee -a "$DIAG"
             grep -E '\|.*\.zip\|' "$DIAG" > /tmp/cand.txt 2>/dev/null || true
-            echo "--- 候选 ---" | tee -a "$DIAG"
-            cat /tmp/cand.txt 2>/dev/null | tee -a "$DIAG" || true
             while IFS='|' read -r tag name size url; do
               [ -n "${url:-}" ] || continue
               if try_url "$url" "附件 $tag/$name"; then OK="$url"; break; fi
             done < /tmp/cand.txt
           fi
 
-          # ③ 兜底：约定路径（本仓库 assets 这个 tag 下的同名包）
           if [ -z "$OK" ]; then
             guess="https://github.com/${{ github.repository }}/releases/download/assets/Roblox-studio-web.zip"
             if try_url "$guess" "兜底约定路径"; then OK="$guess"; fi
@@ -107,17 +113,22 @@ jobs:
           if [ ! -f Web/index.html ]; then
             found=$(find Web -maxdepth 3 -name index.html | head -1 || true)
             if [ -n "${found:-}" ]; then
-              d=$(dirname "$found")
-              echo "→ 资源在子目录 $d，上提一层"
-              shopt -s dotglob
-              mv "$d"/* Web/ 2>/dev/null || true
-              shopt -u dotglob
-              rm -rf "$d"
+              d=$(dirname "$found"); echo "→ 资源在子目录 $d，上提一层"
+              shopt -s dotglob; mv "$d"/* Web/ 2>/dev/null || true; shopt -u dotglob; rm -rf "$d"
             fi
           fi
           [ -f Web/index.html ] || { echo "::error::解压后没有 index.html"; exit 1; }
 
-          cp ios-shim.js welcome.html Web/inject/
+          # 键鼠垫片与欢迎页：仓库里在哪个位置都能找到
+          for f in ios-shim.js welcome.html; do
+            src=$(find . -maxdepth 5 -name "$f" -not -path "./Web/*" | head -1)
+            if [ -n "${src:-}" ]; then
+              cp "$src" "Web/inject/$f"
+              echo "  垫片 $f ← $src" | tee -a "$DIAG"
+            else
+              echo "::warning::仓库里没有 $f，App 会缺少指针锁/虚拟鼠标支持" | tee -a "$DIAG"
+            fi
+          done
           ls -lh Web | tee -a "$DIAG"
           for pair in "Aya.Studio.wasm 60000000" "Aya.Studio.data 200000000"; do
             set -- $pair
@@ -130,8 +141,10 @@ jobs:
 
       - name: 编译 Swift 成 .app
         run: |
+          SDIR=$(dirname "$(find . -maxdepth 4 -name AppDelegate.swift | head -1)")
+          PLIST=$(find . -maxdepth 4 -name Info.plist | head -1)
+          echo "SDIR=$SDIR  PLIST=$PLIST"
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          echo "SDK=$SDK"
           mkdir -p build/AyaStudio.app
           set +e
           OUTPUT=$(xcrun --sdk iphoneos swiftc \
@@ -141,18 +154,22 @@ jobs:
             -parse-as-library \
             -O \
             -module-name AyaStudio \
-            AppDelegate.swift WebHostViewController.swift LocalHTTPServer.swift \
+            "$SDIR/AppDelegate.swift" "$SDIR/WebHostViewController.swift" "$SDIR/LocalHTTPServer.swift" \
             -o build/AyaStudio.app/AyaStudio \
             -framework UIKit -framework WebKit -framework Network 2>&1)
           CODE=$?
           set -e
           echo "$OUTPUT"
           if [ "$CODE" -ne 0 ]; then
-            echo "--- 把前 12 条 error 转成注解，方便复制回传 ---"
             (echo "$OUTPUT" | grep -E "error:" || true) | head -12 | while IFS= read -r line; do
               echo "::error::$(printf '%s' "$line" | sed "s|$PWD/||g")"
             done
-            echo "::error::swiftc 退出码 $CODE"
+            {
+              echo "### 编译失败"
+              echo '```'
+              echo "$OUTPUT" | head -40
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
           ls -lh build/AyaStudio.app/AyaStudio
@@ -160,13 +177,14 @@ jobs:
 
       - name: 组装 app 包并压成 ipa
         run: |
-          set -euo pipefail
+          set -eo pipefail
           APP=build/AyaStudio.app
-          plutil -lint Info.plist
+          PLIST=$(find . -maxdepth 4 -name Info.plist | head -1)
+          plutil -lint "$PLIST"
           sed -e 's|\$(EXECUTABLE_NAME)|AyaStudio|g' \
               -e 's|\$(PRODUCT_BUNDLE_IDENTIFIER)|lol.nodium.ayastudio.wrapper|g' \
               -e 's|\$(PRODUCT_NAME)|AyaStudio|g' \
-              Info.plist > "$APP/Info.plist"
+              "$PLIST" > "$APP/Info.plist"
           printf 'APPL????' > "$APP/PkgInfo"
           cp -R Web "$APP/Web"
           test -f "$APP/Web/index.html"
@@ -179,16 +197,18 @@ jobs:
 
       - name: 产物清点
         run: |
-          set -euo pipefail
-          F="build/AyaStudio.ipa"
-          test -f "$F" || { echo "::error::没生成 ipa"; exit 1; }
+          set -eo pipefail
+          F=build/AyaStudio.ipa
+          [ -f "$F" ] || { echo "::error::没生成 ipa"; exit 1; }
           SIZE=$(wc -c < "$F")
           echo "ipa 字节数 = $SIZE（$((SIZE/1024/1024))MB）"
           shasum -a 256 "$F" | tee build/ipa.sha256
-          if [ "$SIZE" -lt 52428800 ]; then
-            echo "::error::ipa 只有 $((SIZE/1024/1024))MB，Web 资源没进包"
-            exit 1
-          fi
+          [ "$SIZE" -ge 52428800 ] || { echo "::error::ipa 只有 $((SIZE/1024/1024))MB，Web 资源没进包"; exit 1; }
+          {
+            echo "### 构建成功"
+            echo "- ipa：$((SIZE/1024/1024))MB"
+            echo "- 机型：${{ matrix.os }}"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: 上传产物（Artifacts）
         if: always()
@@ -206,14 +226,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
+          set -eo pipefail
           TAG="ipa-build-${GITHUB_RUN_NUMBER}-${{ matrix.os }}"
-          echo "→ 创建 Release $TAG"
-          if ! gh release create "$TAG" \
-                build/AyaStudio.ipa build/ipa.sha256 \
+          if ! gh release create "$TAG" build/AyaStudio.ipa build/ipa.sha256 \
                 --title "AyaStudio IPA build ${GITHUB_RUN_NUMBER} (${{ matrix.os }})" \
                 --notes "未签名 ipa，GitHub Actions 自动构建。下载 AyaStudio.ipa 后自行签名安装。" ; then
-            echo "::error::发布 Release 失败。99% 是仓库权限：Settings → Actions → General → Workflow permissions 选 Read and write permissions，然后重跑。"
+            echo "::error::发布 Release 失败。多半是 Settings → Actions → General → Workflow permissions 没选 Read and write permissions。"
             exit 1
           fi
           gh release view "$TAG" --json url --jq '.url'
@@ -221,6 +239,6 @@ jobs:
       - name: 汇总
         if: always()
         run: |
-          echo "::notice title=ipa 下载（${{ matrix.os }}）::https://github.com/${{ github.repository }}/releases"
-          echo "::notice title=本次运行日志::https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          echo "::notice title=ipa 下载::https://github.com/${{ github.repository }}/releases"
+          echo "::notice title=本次运行::https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           ls -lh build/ 2>/dev/null || true
