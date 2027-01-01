@@ -1,7 +1,7 @@
 name: Build unsigned IPA
 
 # ─────────────────────────────────────────────────────────────
-# workflow-version: 11
+# workflow-version: 12
 # 自适应两种仓库布局：管你把文件平铺在根目录，还是按 ios/ + web/ 分开放，都能构建。
 # 不依赖 brew / xcodegen / xcodebuild，直接用 xcrun swiftc 编出 .app 再压成 ipa。
 #
@@ -33,7 +33,7 @@ jobs:
 
       - name: 自检与定位文件
         run: |
-          echo "workflow-version: 11"
+          echo "workflow-version: 12"
           echo "runner: ${{ matrix.os }}"
           sw_vers
           xcrun --sdk iphoneos --show-sdk-version
@@ -63,8 +63,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eo pipefail
+          # 注意：macOS 卷不区分大小写，仓库里的 web/ 与 Web/ 是同一个目录。
+          # 所以资源统一落在独立目录 www/，避免与仓库的 web/ 撞车。
+          STAGE=www
           DIAG=build/diag.txt
-          mkdir -p build Web/inject
+          mkdir -p build "$STAGE/inject"
           : > "$DIAG"
           trap 'code=$?; echo "::error::第 $LINENO 行失败（码 $code），失败命令：$BASH_COMMAND"; { echo "### 资源诊断（第 $LINENO 行，码 $code）"; echo "失败命令：\`$BASH_COMMAND\`"; echo "\`\`\`"; tail -30 "$DIAG"; echo "\`\`\`"; } >> "$GITHUB_STEP_SUMMARY"; exit $code' ERR
 
@@ -93,7 +96,7 @@ jobs:
             echo "→ 枚举本仓库 Release 附件" | tee -a "$DIAG"
             gh api "repos/${{ github.repository }}/releases" \
                --jq '.[] | .tag_name as $t | .assets[] | "\($t)|\(.name)|\(.size)|\(.browser_download_url)"' \
-               >> "$DIAG" 2>&1 || echo "枚举失败" | tee -a "$DIAG"
+               >> "$DIAG" 2>&1 || echo "枚举失败（gh 不可用或无权限），改用兜底路径" | tee -a "$DIAG"
             grep -E '\|.*\.zip\|' "$DIAG" > /tmp/cand.txt 2>/dev/null || true
             while IFS='|' read -r tag name size url; do
               [ -n "${url:-}" ] || continue
@@ -109,35 +112,40 @@ jobs:
           [ -n "$OK" ] || { echo "::error::所有来源都没拿到有效 zip。请确认仓库 Releases 里有 Roblox-studio-web.zip 附件"; exit 1; }
           echo "✓ 取得 zip：$OK" | tee -a "$DIAG"
 
-          unzip -q -o /tmp/web.zip -d Web
-          if [ ! -f Web/index.html ]; then
-            found=$(find Web -maxdepth 3 -name index.html -print -quit)
+          unzip -q -o /tmp/web.zip -d "$STAGE"
+          if [ ! -f "$STAGE/index.html" ]; then
+            found=$(find "$STAGE" -maxdepth 3 -name index.html -print -quit)
             if [ -n "${found:-}" ]; then
               d=$(dirname "$found"); echo "→ 资源在子目录 $d，上提一层"
-              shopt -s dotglob; mv "$d"/* Web/ 2>/dev/null || true; shopt -u dotglob; rm -rf "$d"
+              shopt -s dotglob; mv "$d"/* "$STAGE"/ 2>/dev/null || true; shopt -u dotglob; rm -rf "$d"
             fi
           fi
-          [ -f Web/index.html ] || { echo "::error::解压后没有 index.html"; exit 1; }
+          [ -f "$STAGE/index.html" ] || { echo "::error::解压后没有 index.html"; exit 1; }
 
-          # 键鼠垫片与欢迎页：仓库里在哪个位置都能找到
+          # 键鼠垫片与欢迎页：从仓库任意位置取，落进 $STAGE/inject
           for f in ios-shim.js welcome.html; do
-            src=$(find . -maxdepth 5 -name "$f" -not -path "./Web/*" -print -quit)
-            if [ -n "${src:-}" ]; then
-              cp "$src" "Web/inject/$f"
-              echo "  垫片 $f ← $src" | tee -a "$DIAG"
-            else
+            src=$(find . -maxdepth 5 -name "$f" -not -path "./$STAGE/*" -print -quit)
+            if [ -z "${src:-}" ]; then
               echo "::warning::仓库里没有 $f，App 会缺少指针锁/虚拟鼠标支持" | tee -a "$DIAG"
+              continue
+            fi
+            dest="$STAGE/inject/$f"
+            if [ "$src" -ef "$dest" ]; then
+              echo "  $f 已在目标位置（大小写不敏感卷上是同一文件），跳过" | tee -a "$DIAG"
+            else
+              cp "$src" "$dest"
+              echo "  垫片 $f ← $src" | tee -a "$DIAG"
             fi
           done
-          ls -lh Web | tee -a "$DIAG"
+          ls -lh "$STAGE" | tee -a "$DIAG"
           for pair in "Aya.Studio.wasm 60000000" "Aya.Studio.data 200000000"; do
             set -- $pair
-            [ -f "Web/$1" ] || { echo "::error::Web/$1 不存在"; exit 1; }
-            actual=$(wc -c < "Web/$1")
-            [ "$actual" -ge "$2" ] || { echo "::error::Web/$1 只有 $((actual/1024/1024))MB，被截断"; exit 1; }
+            [ -f "$STAGE/$1" ] || { echo "::error::$STAGE/$1 不存在"; exit 1; }
+            actual=$(wc -c < "$STAGE/$1")
+            [ "$actual" -ge "$2" ] || { echo "::error::$1 只有 $((actual/1024/1024))MB，被截断"; exit 1; }
             echo "  $1 = $((actual/1024/1024))MB" | tee -a "$DIAG"
           done
-          { echo "### 资源就绪"; echo "- 来源：$OK"; } >> "$GITHUB_STEP_SUMMARY"
+          { echo "### 资源就绪"; echo "- 来源：$OK"; echo "- 落盘目录：\`$STAGE/\`（避免与仓库 web/ 大小写冲突）"; } >> "$GITHUB_STEP_SUMMARY"
 
       - name: 编译 Swift 成 .app
         run: |
@@ -186,7 +194,7 @@ jobs:
               -e 's|\$(PRODUCT_NAME)|AyaStudio|g' \
               "$PLIST" > "$APP/Info.plist"
           printf 'APPL????' > "$APP/PkgInfo"
-          cp -R Web "$APP/Web"
+          cp -R www "$APP/Web"
           test -f "$APP/Web/index.html"
           du -sh "$APP"
           rm -rf build/Payload && mkdir -p build/Payload
